@@ -1,0 +1,27 @@
+.env
+.env.*
+!.env.example
+!.env.template
+!.env.sample
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+# Android signing keys, properties, and build artifacts
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.aab
+*.apk
+*.pem
+keystore.properties
+signing.properties
+
