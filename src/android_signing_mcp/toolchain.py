@@ -20,6 +20,35 @@ def _version_sort_key(name: str) -> tuple[int, ...]:
     return tuple(parts) if parts else (0,)
 
 
+def _iter_win_jdk_bin_dirs(program_files: Path) -> list[Path]:
+    """Windows 標準インストール先の JDK/JBR bin 候補を優先順で列挙する。"""
+    # Android Studio2 等の番号付き最新版を優先しつつ旧 Android Studio もフォールバックに残す
+    studio_dirs = sorted(
+        program_files.glob("Android/Android Studio*/jbr/bin"),
+        key=lambda folder: _version_sort_key(folder.parent.parent.name),
+        reverse=True,
+    )
+    jdk_dirs: list[Path] = []
+    for pattern in (
+        "BellSoft/LibericaJDK-*/bin",
+        "Eclipse Adoptium/jdk-*/bin",
+        "Java/jdk-*/bin",
+    ):
+        matches = [
+            folder
+            for folder in program_files.glob(pattern)
+            if _version_sort_key(folder.parent.name) >= (17,)
+        ]
+        jdk_dirs.extend(
+            sorted(
+                matches,
+                key=lambda folder: _version_sort_key(folder.parent.name),
+                reverse=True,
+            )
+        )
+    return [*studio_dirs, *jdk_dirs]
+
+
 def _find_jdk_binary(name: str) -> str | None:
     java_home = os.environ.get("JAVA_HOME", "").strip()
     if java_home:
@@ -33,16 +62,10 @@ def _find_jdk_binary(name: str) -> str | None:
 
     if sys.platform == "win32":
         program_files = Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
-        for pattern in (
-            "Android/Android Studio/jbr/bin",
-            "BellSoft/LibericaJDK-17/bin",
-            "Eclipse Adoptium/jdk-17*/bin",
-            "Java/jdk-17*/bin",
-        ):
-            for folder in sorted(program_files.glob(pattern)):
-                exe = folder / f"{name}.exe"
-                if exe.is_file():
-                    return str(exe)
+        for folder in _iter_win_jdk_bin_dirs(program_files):
+            exe = folder / f"{name}.exe"
+            if exe.is_file():
+                return str(exe)
     return None
 
 
