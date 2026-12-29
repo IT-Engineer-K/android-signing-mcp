@@ -67,3 +67,23 @@ def test_find_jdk_binary_skips_jdk_below_17_and_falls_back_to_jdk17(
     jdk17_java = _touch_exe(tmp_path / "BellSoft" / "LibericaJDK-17" / "bin" / "java.exe")
 
     assert toolchain._find_jdk_binary("java") == str(jdk17_java)
+
+
+def test_diagnose_toolchain_detects_aapt2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sdk_root = tmp_path / "sdk"
+    bt_dir = sdk_root / "build-tools" / "36.0.0"
+    _touch_exe(bt_dir / "apksigner.bat")
+    _touch_exe(bt_dir / "zipalign.exe")
+    aapt2 = _touch_exe(bt_dir / "aapt2.exe")
+
+    monkeypatch.setattr(toolchain.sys, "platform", "win32")
+    monkeypatch.setenv("ANDROID_HOME", str(sdk_root))
+    monkeypatch.setenv("ANDROID_SIGNING_MCP_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setattr(toolchain, "_find_jdk_binary", lambda name: f"/jdk/{name}")
+
+    diag = toolchain.diagnose_toolchain()
+    assert diag.aapt2_path == str(aapt2)
+    assert diag.issues == ()

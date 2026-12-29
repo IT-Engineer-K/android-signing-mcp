@@ -1,14 +1,33 @@
-"""署名済み `.aab` / `.apk` の署名検証およびリリース品質検査(16KB整列・シンボル・テストID)。"""
+"""署名済み `.aab` / `.apk` の署名検証およびリリース品質検査(16KB整列・シンボル・テストID・第4条検査)。"""
 
 from __future__ import annotations
 
+import hashlib
 import re
 import struct
 import subprocess
 import zipfile
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
-from .models import ArtifactKind, CommandExecutionError, ConfigError, VerifyResult
+from .manifest_parser import (
+    compute_manifest_diff,
+    extract_aab_manifest,
+    extract_apk_manifest,
+    load_baseline_manifest,
+    manifest_from_mapping,
+)
+from .models import (
+    ArtifactKind,
+    CommandExecutionError,
+    ConfigError,
+    ManifestDiff,
+    ManifestMetadata,
+    ToolDiagnostics,
+    VerificationError,
+    VerifyResult,
+)
 from .toolchain import diagnose_toolchain
 
 ADMOB_TEST_APP_ID = "ca-app-pub-3940256099942544"
@@ -20,6 +39,20 @@ PAGE_SIZE_16KB = 16384
 ELF_MAGIC = b"\x7fELF"
 PT_LOAD = 1
 TARGET_64BIT_ABIS = ("arm64-v8a", "x86_64")
+SHA256_CHUNK_SIZE = 65536
+CERT_SHA256_RE = re.compile(
+    r"SHA-?256(?:\s+digest)?\s*:\s*([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){31}|[0-9A-Fa-f]{64})",
+    re.IGNORECASE,
+)
+
+
+def compute_file_sha256(artifact_path: Path) -> str:
+    """対象成果物ファイルの SHA-256 hex digest をチャンク読み込みで算出する。"""
+    digest = hashlib.sha256()
+    with artifact_path.open("rb") as fh:
+        while chunk := fh.read(SHA256_CHUNK_SIZE):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def check_elf_16kb_alignment(elf_bytes: bytes) -> bool | None:
@@ -128,21 +161,67 @@ def inspect_archive_quality(artifact_path: Path, kind: ArtifactKind) -> dict[str
     }
 
 
+def _extract_signing_cert_sha256(
+    artifact_path: Path,
+    kind: ArtifactKind,
+    diag: ToolDiagnostics,
+) -> str | None:
+    """署名証明書の SHA-256 フィンガープリント(小文字64桁hex)を抽出する。取得不能時は None。"""
+    if kind == "aab":
+        if not diag.keytool_path:
+            return None
+        cmd = [diag.keytool_path, "-printcert", "-jarfile", str(artifact_path)]
+    else:
+        if not diag.apksigner_path:
+            return None
+        cmd = [diag.apksigner_path, "verify", "--print-certs", str(artifact_path)]
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise CommandExecutionError(f"署名証明書確認コマンドの実行に失敗しました: {exc}") from exc
+
+    if proc.returncode != 0:
+        return None
+
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    match = CERT_SHA256_RE.search(combined)
+    if match is None:
+        return None
+    normalized = match.group(1).replace(":", "").lower()
+    return normalized if len(normalized) == 64 else None
+
+
 def _verify_signature_external(
     artifact_path: Path,
     kind: ArtifactKind,
     *,
     config_dir: Path | None = None,
+    diag: ToolDiagnostics | None = None,
 ) -> tuple[bool, str | None]:
-    diag = diagnose_toolchain(config_dir=config_dir)
+    resolved_diag = diag if diag is not None else diagnose_toolchain(config_dir=config_dir)
     if kind == "aab":
-        if not diag.jarsigner_path:
+        if not resolved_diag.jarsigner_path:
             return False, "jarsigner が見つからないため AAB 署名を検証できません。"
-        cmd = [diag.jarsigner_path, "-verify", "-verbose", "-certs", str(artifact_path)]
+        cmd = [resolved_diag.jarsigner_path, "-verify", "-verbose", "-certs", str(artifact_path)]
     else:
-        if not diag.apksigner_path:
+        if not resolved_diag.apksigner_path:
             return False, "apksigner が見つからないため APK 署名を検証できません。"
-        cmd = [diag.apksigner_path, "verify", "--verbose", "--print-certs", str(artifact_path)]
+        cmd = [
+            resolved_diag.apksigner_path,
+            "verify",
+            "--verbose",
+            "--print-certs",
+            str(artifact_path),
+        ]
 
     try:
         proc = subprocess.run(
@@ -164,14 +243,68 @@ def _verify_signature_external(
     return True, None
 
 
+def _extract_manifest_for_artifact(
+    path: Path,
+    kind: ArtifactKind,
+    diag: ToolDiagnostics,
+    errors: list[str],
+    warnings: list[str],
+) -> ManifestMetadata | None:
+    if kind == "aab":
+        try:
+            return extract_aab_manifest(path)
+        except VerificationError as exc:
+            errors.append(str(exc))
+            return None
+
+    if not diag.aapt2_path:
+        warnings.append("aapt2 が見つからないため APK の Manifest メタデータを抽出できません。")
+        return None
+    try:
+        return extract_apk_manifest(path, diag.aapt2_path)
+    except VerificationError as exc:
+        errors.append(str(exc))
+        return None
+
+
+def _resolve_baseline(
+    baseline_path: str | Path | None,
+    baseline_manifest: Mapping[str, Any] | None,
+    diag: ToolDiagnostics,
+) -> tuple[ManifestMetadata | None, str | None, str | None]:
+    """`(baseline_meta, baseline_source, baseline_error)` を返す。"""
+    if baseline_path is not None:
+        bpath = Path(baseline_path).expanduser().resolve()
+        try:
+            return load_baseline_manifest(bpath, aapt2_path=diag.aapt2_path), str(bpath), None
+        except VerificationError as exc:
+            return None, str(bpath), str(exc)
+    if baseline_manifest is not None:
+        return manifest_from_mapping(baseline_manifest, context="baseline_manifest"), "inline", None
+    return None, None, None
+
+
 def verify_artifact(
     artifact_path: str | Path,
     *,
     artifact_kind: ArtifactKind | None = None,
     require_signature: bool = True,
     config_dir: Path | None = None,
+    baseline_path: str | Path | None = None,
+    baseline_manifest: Mapping[str, Any] | None = None,
+    expected_package: str | None = None,
+    fail_on_manifest_diff: bool = False,
 ) -> VerifyResult:
-    """`.aab` または `.apk` の署名およびリリース品質検証を一括実行する。"""
+    """`.aab` または `.apk` の署名・リリース品質・第4条第3項検査を一括実行する。"""
+    if baseline_path is not None and baseline_manifest is not None:
+        raise ConfigError("baseline_path と baseline_manifest は同時に指定できません。")
+
+    cleaned_expected_pkg: str | None = None
+    if expected_package is not None:
+        cleaned_expected_pkg = expected_package.strip()
+        if not cleaned_expected_pkg:
+            raise ConfigError("expected_package は空文字列にできません。")
+
     path = Path(artifact_path).expanduser().resolve()
     if not path.is_file():
         raise ConfigError(f"検証対象ファイルが見つかりません: '{path}'")
@@ -187,8 +320,11 @@ def verify_artifact(
     else:
         kind = artifact_kind
 
+    artifact_sha256 = compute_file_sha256(path)
     archive = inspect_archive_quality(path, kind)
-    sig_valid, sig_err = _verify_signature_external(path, kind, config_dir=config_dir)
+    diag = diagnose_toolchain(config_dir=config_dir)
+    sig_valid, sig_err = _verify_signature_external(path, kind, config_dir=config_dir, diag=diag)
+    signing_cert_sha256 = _extract_signing_cert_sha256(path, kind, diag)
 
     errors: list[str] = []
     warnings: list[str] = []
@@ -218,6 +354,70 @@ def verify_artifact(
         if has_proguard_map is False:
             warnings.append("AAB 内に proguard.map が見つかりません(難読化未設定または未同梱)。")
 
+    manifest = _extract_manifest_for_artifact(path, kind, diag, errors, warnings)
+    manifest_diff: ManifestDiff | None = None
+    article4_hold = False
+
+    if cleaned_expected_pkg is not None:
+        if manifest is None or manifest.package_name is None:
+            errors.append(
+                f"Manifest からパッケージ名を取得できないため expected_package ('{cleaned_expected_pkg}') を検証できません。"
+            )
+            article4_hold = True
+        elif manifest.package_name != cleaned_expected_pkg:
+            errors.append(
+                f"パッケージ名が期待値と一致しません: expected='{cleaned_expected_pkg}', actual='{manifest.package_name}'"
+            )
+            article4_hold = True
+
+    baseline_meta, baseline_source, baseline_err = _resolve_baseline(
+        baseline_path,
+        baseline_manifest,
+        diag,
+    )
+    if baseline_err is not None:
+        errors.append(baseline_err)
+        article4_hold = True
+    elif baseline_meta is not None:
+        assert baseline_source is not None
+        if manifest is None:
+            errors.append(
+                "対象成果物の Manifest を取得できないためベースライン差分を比較できません。"
+            )
+            article4_hold = True
+        else:
+            manifest_diff = compute_manifest_diff(
+                manifest,
+                baseline_meta,
+                baseline_source=baseline_source,
+            )
+            if manifest_diff.package_changed:
+                errors.append(
+                    f"パッケージ名がベースラインから変更されています: '{baseline_meta.package_name}' -> '{manifest.package_name}'"
+                )
+                article4_hold = True
+            if manifest_diff.article4_hold_reasons:
+                article4_hold = True
+                hold_msg = "第4条第3項 HOLD 判定(代表判断が必要): " + "; ".join(
+                    manifest_diff.article4_hold_reasons
+                )
+                if fail_on_manifest_diff:
+                    errors.append(hold_msg)
+                else:
+                    warnings.append(hold_msg)
+            if (
+                manifest_diff.version_code_delta is not None
+                and manifest_diff.version_code_delta <= 0
+            ):
+                vc_msg = (
+                    "versionCode がベースラインから増加していません "
+                    f"(baseline={baseline_meta.version_code}, current={manifest.version_code})"
+                )
+                if fail_on_manifest_diff:
+                    errors.append(vc_msg)
+                else:
+                    warnings.append(vc_msg)
+
     ok = len(errors) == 0
     summary = (
         f"検証 PASS: {path.name}"
@@ -240,4 +440,9 @@ def verify_artifact(
         warnings=tuple(warnings),
         errors=tuple(errors),
         summary=summary,
+        artifact_sha256=artifact_sha256,
+        signing_cert_sha256=signing_cert_sha256,
+        manifest=manifest,
+        manifest_diff=manifest_diff,
+        article4_hold=article4_hold,
     )

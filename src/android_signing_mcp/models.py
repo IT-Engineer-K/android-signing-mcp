@@ -81,6 +81,7 @@ class ToolDiagnostics:
     config_path: str
     profiles_count: int
     issues: tuple[str, ...] = ()
+    aapt2_path: str | None = None
 
     @property
     def ready_for_aab(self) -> bool:
@@ -139,6 +140,47 @@ class SignResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ManifestMetadata:
+    """AAB / APK から抽出した AndroidManifest メタデータ。"""
+
+    package_name: str | None
+    version_code: int | None
+    version_name: str | None
+    min_sdk: int | None
+    target_sdk: int | None
+    uses_permissions: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON シリアライズ可能な辞書へ変換する。"""
+        data = asdict(self)
+        data["uses_permissions"] = list(self.uses_permissions)
+        return data
+
+
+@dataclass(frozen=True, slots=True)
+class ManifestDiff:
+    """ベースライン比較による Manifest 差分および第4条第3項 HOLD 判定。"""
+
+    baseline_source: str
+    package_changed: bool
+    baseline_version_code: int | None
+    version_code_delta: int | None
+    baseline_target_sdk: int | None
+    target_sdk_changed: bool
+    added_permissions: tuple[str, ...]
+    removed_permissions: tuple[str, ...]
+    article4_hold_reasons: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON シリアライズ可能な辞書へ変換する。"""
+        data = asdict(self)
+        data["added_permissions"] = list(self.added_permissions)
+        data["removed_permissions"] = list(self.removed_permissions)
+        data["article4_hold_reasons"] = list(self.article4_hold_reasons)
+        return data
+
+
+@dataclass(frozen=True, slots=True)
 class VerifyResult:
     """署名およびリリース品質検証の実行結果。"""
 
@@ -155,6 +197,11 @@ class VerifyResult:
     warnings: tuple[str, ...]
     errors: tuple[str, ...]
     summary: str
+    artifact_sha256: str = ""
+    signing_cert_sha256: str | None = None
+    manifest: ManifestMetadata | None = None
+    manifest_diff: ManifestDiff | None = None
+    article4_hold: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """JSON シリアライズ可能な辞書へ変換する。"""
@@ -163,4 +210,8 @@ class VerifyResult:
         data["test_admob_ids_found"] = list(self.test_admob_ids_found)
         data["warnings"] = list(self.warnings)
         data["errors"] = list(self.errors)
+        if self.manifest is not None:
+            data["manifest"] = self.manifest.to_dict()
+        if self.manifest_diff is not None:
+            data["manifest_diff"] = self.manifest_diff.to_dict()
         return data

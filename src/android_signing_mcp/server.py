@@ -121,13 +121,19 @@ def android_verify_artifact(
     artifact_path: str,
     artifact_kind: Literal["aab", "apk"] | None = None,
     require_signature: bool = True,
+    baseline_path: str | None = None,
+    expected_package: str | None = None,
+    fail_on_manifest_diff: bool = False,
 ) -> dict[str, Any]:
-    """`.aab` / `.apk` の署名検証(jarsigner/apksigner)・16KB ELF整列・debugsymbols・proguard.map・テスト用AdMob ID混入を一括検査する。"""
+    """`.aab` / `.apk` の署名検証・16KB ELF整列・debugsymbols・proguard.map・テスト用AdMob ID・SHA-256・Manifest/第4条差分を一括検査する。"""
     try:
         res = verify_artifact(
             artifact_path,
             artifact_kind=artifact_kind,
             require_signature=require_signature,
+            baseline_path=baseline_path,
+            expected_package=expected_package,
+            fail_on_manifest_diff=fail_on_manifest_diff,
         )
         return res.to_dict()
     except SigningMcpError as exc:
@@ -147,6 +153,9 @@ def android_build_signed(
     no_daemon: bool = False,
     timeout_sec: int = DEFAULT_GRADLE_TIMEOUT_SEC,
     dry_run: bool = False,
+    baseline_path: str | None = None,
+    expected_package: str | None = None,
+    fail_on_manifest_diff: bool = False,
 ) -> dict[str, Any]:
     """未署名リリースビルド→OS資格情報ストア参照による署名→署名・16KB・テストID一括検証までを1コールで完結させる統合ツール。"""
     try:
@@ -204,6 +213,9 @@ def android_build_signed(
             sign_res.output_path,
             artifact_kind=artifact_kind,
             require_signature=True,
+            baseline_path=baseline_path,
+            expected_package=expected_package,
+            fail_on_manifest_diff=fail_on_manifest_diff,
         )
         return {
             "ok": verify_res.ok,

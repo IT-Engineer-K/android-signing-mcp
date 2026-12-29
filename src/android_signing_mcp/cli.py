@@ -57,6 +57,21 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="未署名成果物の品質検査のみ行い署名失敗をエラーにしない",
     )
+    ver.add_argument(
+        "--baseline",
+        default=None,
+        help="比較元の前回 `.aab` / `.apk` または保存済み VerifyResult JSON パス",
+    )
+    ver.add_argument(
+        "--expected-package",
+        default=None,
+        help="期待する Android パッケージ名",
+    )
+    ver.add_argument(
+        "--fail-on-manifest-diff",
+        action="store_true",
+        help="targetSdk / 権限差分 (article4_hold) または versionCode 非増加時に検証失敗とする",
+    )
 
     return parser
 
@@ -133,8 +148,21 @@ def _cmd_delete_secret(profile_name: str) -> int:
     return 0
 
 
-def _cmd_verify(artifact_path: str, allow_unsigned: bool) -> int:
-    res = verify_artifact(artifact_path, require_signature=not allow_unsigned)
+def _cmd_verify(
+    artifact_path: str,
+    allow_unsigned: bool,
+    *,
+    baseline_path: str | None = None,
+    expected_package: str | None = None,
+    fail_on_manifest_diff: bool = False,
+) -> int:
+    res = verify_artifact(
+        artifact_path,
+        require_signature=not allow_unsigned,
+        baseline_path=baseline_path,
+        expected_package=expected_package,
+        fail_on_manifest_diff=fail_on_manifest_diff,
+    )
     _print_json(res.to_dict())
     return 0 if res.ok else 1
 
@@ -166,7 +194,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "delete-secret":
             return _cmd_delete_secret(args.profile)
         if args.command == "verify":
-            return _cmd_verify(args.artifact_path, bool(args.allow_unsigned))
+            return _cmd_verify(
+                args.artifact_path,
+                bool(args.allow_unsigned),
+                baseline_path=args.baseline,
+                expected_package=args.expected_package,
+                fail_on_manifest_diff=bool(args.fail_on_manifest_diff),
+            )
         parser.print_help()
         return 0
     except SigningMcpError as exc:
