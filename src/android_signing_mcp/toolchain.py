@@ -133,6 +133,7 @@ def diagnose_toolchain(config_dir: Path | None = None) -> ToolDiagnostics:
     bt_version, bt_dir = find_latest_build_tools(sdk_root)
     apksigner_path = _find_build_tool(bt_dir, "apksigner")
     zipalign_path = _find_build_tool(bt_dir, "zipalign")
+    aapt2_path = _find_build_tool(bt_dir, "aapt2")
 
     issues: list[str] = []
     if jarsigner_path is None:
@@ -166,4 +167,5 @@ def diagnose_toolchain(config_dir: Path | None = None) -> ToolDiagnostics:
         config_path=str(profiles_path),
         profiles_count=profiles_count,
         issues=tuple(issues),
+        aapt2_path=aapt2_path,
     )
